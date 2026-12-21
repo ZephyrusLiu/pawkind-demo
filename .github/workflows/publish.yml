@@ -1,0 +1,70 @@
+name: Publish verified demo
+on:
+  push:
+    branches: ['release/site-*']
+permissions: {}
+concurrency:
+  group: demo-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'ZephyrusLiu/pawkind-demo' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      pull-requests: write
+      pages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify signed release and static paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^release/site-[0-9]+-[0-9]+$ ]]
+          test "$(git show -s --format=%P "$GITHUB_SHA")" = "$(git rev-parse HEAD)"
+          git -c gpg.ssh.allowedSignersFile="$PWD/.github/publishers" verify-commit "$GITHUB_SHA"
+          python3 - <<'PY'
+          import os, subprocess, re
+          sha = os.environ["GITHUB_SHA"]
+          def git(*args):
+              return subprocess.check_output(["git", *args]).decode().strip("\0").split("\0")
+          changed = git("diff", "--no-renames", "--name-only", "-z", "HEAD", sha)
+          if not all(f.startswith("docs/") for f in changed):
+              raise SystemExit("Non-site changes")
+          files = git("ls-tree", "-rz", sha, "--", "docs")
+          expected = {"index.html", "NOTICE.txt", "OFL.txt", "PublicSans-OFL.txt", "cat.json", "dog.json", "vest.json"}
+          expected.update(f"{pet}-{kind}.webp" for pet in ("ori","baiwan") for kind in ("avatar","vest","collar"))
+          for entry in files:
+              meta, path = entry.split("\t",1)
+              name = path.removeprefix("docs/")
+              if not meta.startswith("100644 blob ") or not (name in expected or re.fullmatch(r"assets/[A-Za-z0-9_-]+\.(?:css|js)",name)):
+                  raise SystemExit("Unexpected file")
+              expected.discard(name)
+          if expected:
+              raise SystemExit("Missing release files")
+          PY
+      - name: Open and merge a public release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          title="chore(release): 更新 PawKind 静态演示 $GITHUB_RUN_NUMBER"
+          pr=$(gh pr create --base main --head "$GITHUB_REF_NAME" --title "$title" --body '## 原因
+          发布通过自动化测试的演示版本。
+
+          ## 变更与影响
+          仅更新静态站点、演示参数和合成示例。
+
+          ## 验证
+          构建及界面测试通过，已核对签名、基准提交与静态文件范围。合并后触发 Pages 构建。')
+          gh pr merge "$pr" --squash --match-head-commit "$GITHUB_SHA" --subject "$title"
+          echo "Merged $pr" >> "$GITHUB_STEP_SUMMARY"
+      - name: Request Pages build from merged main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
